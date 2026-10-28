@@ -86,13 +86,126 @@ struct StateProfile<'a, P: Profile> {
 ///
 /// A diagram showing different ways Block Aligner can be used:
 /// ![Block Aligner modes](https://raw.githubusercontent.com/Daniel-Liu-c0deb0t/block-aligner/main/block_aligner_modes.png)
-pub struct Block<const TRACE: bool, const X_DROP: bool = false, const LOCAL_START: bool = false, const FREE_QUERY_START_GAPS: bool = false, const FREE_QUERY_END_GAPS: bool = false> {
+pub struct Block<const TRACE: bool, const X_DROP: bool = false, const LOCAL_START: bool = false, const FREE_QUERY_START_GAPS: bool = false, const FREE_QUERY_END_GAPS: bool = false, const HEURISTIC_BACK_END_GAPS: bool = false> {
     res: AlignResult,
     allocated: Allocated
 }
 
+/// Best score on a terminal DP boundary among cells actually computed by the
+/// adaptive global traversal. Scores here are relative to the current block
+/// offset; they are converted to absolute scores by `align_core_gen`.
+#[derive(Copy, Clone)]
+struct BoundaryCandidate {
+    score: i16,
+    query_idx: usize,
+    reference_idx: usize
+}
+
+impl BoundaryCandidate {
+    #[inline]
+    fn none() -> Self {
+        Self { score: MIN, query_idx: 0, reference_idx: 0 }
+    }
+
+    #[inline]
+    fn consider(&mut self, score: i16, kernel_i: usize, kernel_j: usize, right: bool) {
+        if score > self.score {
+            self.score = score;
+            if right {
+                self.query_idx = kernel_i;
+                self.reference_idx = kernel_j;
+            } else {
+                // Down rectangles are evaluated by transposing query/reference.
+                self.query_idx = kernel_j;
+                self.reference_idx = kernel_i;
+            }
+        }
+    }
+
+    #[inline]
+    fn merge(&mut self, other: Self) {
+        if other.score > self.score {
+            *self = other;
+        }
+    }
+
+    #[inline]
+    fn is_some(&self) -> bool {
+        self.score != MIN
+    }
+}
+
+#[derive(Copy, Clone)]
+struct AbsoluteBoundaryCandidate {
+    score: i32,
+    query_idx: usize,
+    reference_idx: usize
+}
+
+impl AbsoluteBoundaryCandidate {
+    #[inline]
+    fn none() -> Self {
+        Self { score: i32::MIN, query_idx: 0, reference_idx: 0 }
+    }
+
+    #[inline]
+    fn consider_relative(&mut self, candidate: BoundaryCandidate, offset: i32) {
+        if candidate.is_some() {
+            let score = offset + (candidate.score as i32) - (ZERO as i32);
+            if score > self.score {
+                self.score = score;
+                self.query_idx = candidate.query_idx;
+                self.reference_idx = candidate.reference_idx;
+            }
+        }
+    }
+}
+
+/// Returns whether a compute rectangle contains a cell on the last query row
+/// or the last reference column. The lengths are DP coordinates, so the
+/// terminal row/column are at `query_len`/`reference_len`, respectively.
+#[inline(always)]
+fn touches_terminal_boundary(query_len: usize,
+                             reference_len: usize,
+                             start_i: usize,
+                             start_j: usize,
+                             width: usize,
+                             height: usize) -> bool {
+    (start_i <= query_len && query_len < start_i.saturating_add(height))
+        || (start_j <= reference_len && reference_len < start_j.saturating_add(width))
+}
+
+/// Selects the original hot kernel until a compute rectangle actually touches
+/// a terminal boundary. Keeping this dispatch outside `place_block` prevents
+/// heuristic BACK bookkeeping from increasing the instruction footprint of
+/// every earlier DP cell.
+macro_rules! place_block_dispatch {
+    ($normal_fn:path, $heuristic_normal_fn:path, $boundary_fn:path,
+     $query_len:expr, $reference_len:expr,
+     $start_i:expr, $start_j:expr, $width:expr, $height:expr;
+     $($arg:expr),+ $(,)?) => {{
+        if !HEURISTIC_BACK_END_GAPS {
+            $normal_fn($($arg),+)
+        } else if touches_terminal_boundary(
+                $query_len,
+                $reference_len,
+                $start_i,
+                $start_j,
+                $width,
+                $height,
+            ) {
+            $boundary_fn($($arg),+)
+        } else {
+            $heuristic_normal_fn($($arg),+)
+        }
+    }};
+}
+
 macro_rules! align_core_gen {
-    ($fn_name:ident, $matrix_or_profile:tt, $state:tt, $place_block_right_fn:path, $place_block_down_fn:path) => {
+    ($fn_name:ident, $matrix_or_profile:tt, $state:tt,
+     $place_block_right_fn:path, $place_block_down_fn:path,
+     $place_block_right_heuristic_normal_fn:path, $place_block_down_heuristic_normal_fn:path,
+     $place_block_right_boundary_fn:path, $place_block_down_boundary_fn:path) => {
         #[cfg_attr(feature = "simd_sse2", target_feature(enable = "sse2"))]
         #[cfg_attr(feature = "simd_avx2", target_feature(enable = "avx2"))]
         #[cfg_attr(feature = "simd_wasm", target_feature(enable = "simd128"))]
@@ -103,6 +216,11 @@ macro_rules! align_core_gen {
             let mut best_max = 0i32;
             let mut best_argmax_i = 0usize;
             let mut best_argmax_j = 0usize;
+
+            // HEURISTIC_BACK_END_GAPS keeps the optimized global traversal,
+            // but chooses the best terminal-boundary cell that traversal saw.
+            let mut back_best = AbsoluteBoundaryCandidate::none();
+            let mut back_best_ckpt = back_best;
 
             let mut prev_dir = Direction::Grow;
             let mut dir = Direction::Grow;
@@ -143,7 +261,7 @@ macro_rules! align_core_gen {
                 let mut grow_D_max = simd_set1_i16(MIN);
                 let mut grow_D_argmax_i = simd_set1_i16(0);
                 let mut grow_D_argmax_j = simd_set1_i16(0);
-                let (D_max, D_argmax_i, D_argmax_j, mut right_max, mut down_max) = match dir {
+                let (D_max, D_argmax_i, D_argmax_j, mut right_max, mut down_max, boundary_candidate) = match dir {
                     Direction::Right => {
                         off = off_max;
                         #[cfg(feature = "debug")]
@@ -159,7 +277,16 @@ macro_rules! align_core_gen {
 
                         // compute new elements in the block as a result of shifting by the step size
                         // this region should be block_size x step
-                        let (D_max, D_argmax_i, D_argmax_j) = $place_block_right_fn(
+                        let (D_max, D_argmax_i, D_argmax_j, boundary_candidate) = place_block_dispatch!(
+                            $place_block_right_fn,
+                            $place_block_right_heuristic_normal_fn,
+                            $place_block_right_boundary_fn,
+                            state.query.len(),
+                            state.reference.len(),
+                            state.i,
+                            state.j + block_size - STEP,
+                            STEP,
+                            block_size;
                             &state,
                             state.query,
                             state.reference,
@@ -174,7 +301,7 @@ macro_rules! align_core_gen {
                             self.allocated.temp_buf2.as_mut_ptr(),
                             if prev_dir == Direction::Down { simd_adds_i16(D_corner, off_add) } else { simd_set1_i16(MIN) },
                             clamp(-off + (ZERO as i32)),
-                            true
+                            true,
                         );
 
                         // sum of a couple elements on the right border
@@ -192,7 +319,7 @@ macro_rules! align_core_gen {
                         // sum of a couple elements on the bottom border
                         let down_max = Self::prefix_max(self.allocated.D_row.as_ptr());
 
-                        (D_max, D_argmax_i, D_argmax_j, right_max, down_max)
+                        (D_max, D_argmax_i, D_argmax_j, right_max, down_max, boundary_candidate)
                     },
                     Direction::Down => {
                         off = off_max;
@@ -209,7 +336,16 @@ macro_rules! align_core_gen {
 
                         // compute new elements in the block as a result of shifting by the step size
                         // this region should be step x block_size
-                        let (D_max, D_argmax_i, D_argmax_j) = $place_block_down_fn(
+                        let (D_max, D_argmax_i, D_argmax_j, boundary_candidate) = place_block_dispatch!(
+                            $place_block_down_fn,
+                            $place_block_down_heuristic_normal_fn,
+                            $place_block_down_boundary_fn,
+                            state.reference.len(),
+                            state.query.len(),
+                            state.j,
+                            state.i + block_size - STEP,
+                            STEP,
+                            block_size;
                             &state,
                             state.reference,
                             state.query,
@@ -224,7 +360,7 @@ macro_rules! align_core_gen {
                             self.allocated.temp_buf2.as_mut_ptr(),
                             if prev_dir == Direction::Right { simd_adds_i16(D_corner, off_add) } else { simd_set1_i16(MIN) },
                             clamp(-off + (ZERO as i32)),
-                            false
+                            false,
                         );
 
                         // sum of a couple elements on the bottom border
@@ -242,7 +378,7 @@ macro_rules! align_core_gen {
                         // sum of a couple elements on the right border
                         let right_max = Self::prefix_max(self.allocated.D_col.as_ptr());
 
-                        (D_max, D_argmax_i, D_argmax_j, right_max, down_max)
+                        (D_max, D_argmax_i, D_argmax_j, right_max, down_max, boundary_candidate)
                     },
                     Direction::Grow => {
                         D_corner = simd_set1_i16(MIN);
@@ -259,7 +395,16 @@ macro_rules! align_core_gen {
 
                         // down
                         // this region should be prev_size x prev_size
-                        let (D_max1, D_argmax_i1, D_argmax_j1) = $place_block_down_fn(
+                        let (D_max1, D_argmax_i1, D_argmax_j1, boundary_candidate1) = place_block_dispatch!(
+                            $place_block_down_fn,
+                            $place_block_down_heuristic_normal_fn,
+                            $place_block_down_boundary_fn,
+                            state.reference.len(),
+                            state.query.len(),
+                            state.j,
+                            state.i + prev_size,
+                            grow_step,
+                            prev_size;
                             &state,
                             state.reference,
                             state.query,
@@ -274,7 +419,7 @@ macro_rules! align_core_gen {
                             self.allocated.C_col.as_mut_ptr().add(prev_size),
                             simd_set1_i16(MIN),
                             clamp(-off + (ZERO as i32)),
-                            false
+                            false,
                         );
 
                         #[cfg(feature = "debug")]
@@ -286,7 +431,16 @@ macro_rules! align_core_gen {
 
                         // right
                         // this region should be block_size x prev_size
-                        let (D_max2, D_argmax_i2, D_argmax_j2) = $place_block_right_fn(
+                        let (D_max2, D_argmax_i2, D_argmax_j2, mut boundary_candidate2) = place_block_dispatch!(
+                            $place_block_right_fn,
+                            $place_block_right_heuristic_normal_fn,
+                            $place_block_right_boundary_fn,
+                            state.query.len(),
+                            state.reference.len(),
+                            state.i,
+                            state.j + prev_size,
+                            grow_step,
+                            block_size;
                             &state,
                             state.query,
                             state.reference,
@@ -301,7 +455,7 @@ macro_rules! align_core_gen {
                             self.allocated.R_row.as_mut_ptr().add(prev_size),
                             simd_set1_i16(MIN),
                             clamp(-off + (ZERO as i32)),
-                            true
+                            true,
                         );
 
                         let right_max = Self::prefix_max(self.allocated.D_col.as_ptr());
@@ -325,9 +479,19 @@ macro_rules! align_core_gen {
                             self.allocated.trace.save_ckpt();
                         }
 
-                        (D_max2, D_argmax_i2, D_argmax_j2, right_max, down_max)
+                        boundary_candidate2.merge(boundary_candidate1);
+
+                        (D_max2, D_argmax_i2, D_argmax_j2, right_max, down_max, boundary_candidate2)
                     }
                 };
+
+                if HEURISTIC_BACK_END_GAPS {
+                    back_best.consider_relative(boundary_candidate, off);
+                    // Direction::Grow saves a new checkpoint inside the match.
+                    if dir == Direction::Grow {
+                        back_best_ckpt = back_best;
+                    }
+                }
 
                 prev_dir = dir;
                 let D_max_max = if FREE_QUERY_END_GAPS {
@@ -423,6 +587,10 @@ macro_rules! align_core_gen {
                             self.allocated.trace.save_ckpt();
                         }
 
+                        if HEURISTIC_BACK_END_GAPS {
+                            back_best_ckpt = back_best;
+                        }
+
                         grow_no_max = false;
                     }
 
@@ -495,6 +663,9 @@ macro_rules! align_core_gen {
                         if TRACE {
                             self.allocated.trace.restore_ckpt();
                         }
+                        if HEURISTIC_BACK_END_GAPS {
+                            back_best = back_best_ckpt;
+                        }
 
                         y_drop_iter = 0;
                         continue;
@@ -543,6 +714,9 @@ macro_rules! align_core_gen {
                         if TRACE {
                             self.allocated.trace.save_ckpt();
                         }
+                        if HEURISTIC_BACK_END_GAPS {
+                            back_best_ckpt = back_best;
+                        }
 
                         y_drop_iter = 0;
                     }
@@ -564,7 +738,14 @@ macro_rules! align_core_gen {
                 println!("end block size: {}", block_size);
             }
 
-            self.res = if X_DROP || FREE_QUERY_END_GAPS {
+            self.res = if HEURISTIC_BACK_END_GAPS {
+                debug_assert!(back_best.score != i32::MIN);
+                AlignResult {
+                    score: back_best.score,
+                    query_idx: back_best.query_idx,
+                    reference_idx: back_best.reference_idx
+                }
+            } else if X_DROP || FREE_QUERY_END_GAPS {
                 AlignResult {
                     score: best_max,
                     query_idx: best_argmax_i,
@@ -610,12 +791,13 @@ macro_rules! align_core_gen {
 /// Right and down shifts must be handled separately since a sequence
 /// is aligned to a profile.
 macro_rules! place_block_profile_gen {
-    ($fn_name:ident, $query: ident, $query_type: ty, $reference: ident, $reference_type: ty, $q: ident, $r: ident, $right: expr) => {
+    ($fn_name:ident, $query: ident, $query_type: ty, $reference: ident, $reference_type: ty, $q: ident, $r: ident, $right: expr, $track_boundary:expr, $inline:meta) => {
         #[cfg_attr(feature = "simd_sse2", target_feature(enable = "sse2"))]
         #[cfg_attr(feature = "simd_avx2", target_feature(enable = "avx2"))]
         #[cfg_attr(feature = "simd_wasm", target_feature(enable = "simd128"))]
         #[cfg_attr(feature = "simd_neon", target_feature(enable = "neon"))]
         #[allow(non_snake_case)]
+        #[$inline]
         unsafe fn $fn_name<P: Profile>(_state: &StateProfile<P>,
                                        $query: $query_type,
                                        $reference: $reference_type,
@@ -630,12 +812,13 @@ macro_rules! place_block_profile_gen {
                                        R_row: *mut i16,
                                        mut D_corner: Simd,
                                        relative_zero: i16,
-                                       _right: bool) -> (Simd, Simd, Simd) {
+                                       _right: bool) -> (Simd, Simd, Simd, BoundaryCandidate) {
             let gap_extend = simd_set1_i16($r.get_gap_extend() as i16);
             let (gap_extend_all, prefix_scan_consts) = get_prefix_scan_consts(gap_extend);
             let mut D_max = simd_set1_i16(MIN);
             let mut D_argmax_i = simd_set1_i16(0);
             let mut D_argmax_j = simd_set1_i16(0);
+            let mut boundary_candidate = BoundaryCandidate::none();
 
             let mut idx = 0;
             let mut gap_open_C = simd_set1_i16(MIN);
@@ -644,7 +827,7 @@ macro_rules! place_block_profile_gen {
             let mut gap_close_R = simd_set1_i16(MIN);
 
             if width == 0 || height == 0 {
-                return (D_max, D_argmax_i, D_argmax_j);
+                return (D_max, D_argmax_i, D_argmax_j, boundary_candidate);
             }
 
             // hottest loop in the whole program
@@ -756,6 +939,31 @@ macro_rules! place_block_profile_gen {
                         D_argmax_j = simd_blend_i8(D_argmax_j, simd_set1_i16(j as i16), mask);
                     }
 
+                    if $track_boundary {
+                        let kernel_j = start_j + j;
+                        let is_last_col = kernel_j == $reference.len();
+                        let kernel_i = start_i + i;
+                        if is_last_col {
+                            Self::consider_last_column_vector(
+                                &mut boundary_candidate,
+                                D11,
+                                kernel_i,
+                                kernel_j,
+                                $query.len(),
+                                $right,
+                            );
+                        } else if kernel_i <= $query.len() && $query.len() < kernel_i + L {
+                            // The last row contributes exactly one lane per column.
+                            let lane = $query.len() - kernel_i;
+                            boundary_candidate.consider(
+                                simd_slow_extract_i16(D11, lane),
+                                $query.len(),
+                                kernel_j,
+                                $right,
+                            );
+                        }
+                    }
+
                     simd_store(D_col.add(i) as _, D11);
                     simd_store(C_col.add(i) as _, C11);
                     i += L;
@@ -777,7 +985,7 @@ macro_rules! place_block_profile_gen {
                 }
             }
 
-            (D_max, D_argmax_i, D_argmax_j)
+            (D_max, D_argmax_i, D_argmax_j, boundary_candidate)
         }
     };
 }
@@ -788,7 +996,7 @@ const STEP: usize = 8;
 const X_DROP_ITER: usize = 2; // make sure that the X-drop iteration is truly met instead of just one "bad" step
 const SHRINK: bool = true; // whether to allow the block size to shrink by powers of 2
 const SHRINK_SUFFIX_LEN: usize = STEP / 4;
-impl<const TRACE: bool, const X_DROP: bool, const LOCAL_START: bool, const FREE_QUERY_START_GAPS: bool, const FREE_QUERY_END_GAPS: bool> Block<{ TRACE }, { X_DROP }, { LOCAL_START }, { FREE_QUERY_START_GAPS }, { FREE_QUERY_END_GAPS }> {
+impl<const TRACE: bool, const X_DROP: bool, const LOCAL_START: bool, const FREE_QUERY_START_GAPS: bool, const FREE_QUERY_END_GAPS: bool, const HEURISTIC_BACK_END_GAPS: bool> Block<{ TRACE }, { X_DROP }, { LOCAL_START }, { FREE_QUERY_START_GAPS }, { FREE_QUERY_END_GAPS }, { HEURISTIC_BACK_END_GAPS }> {
     /// Allocate a block aligner instance with an upper bound query length,
     /// reference length, and max block size.
     ///
@@ -825,6 +1033,11 @@ impl<const TRACE: bool, const X_DROP: bool, const LOCAL_START: bool, const FREE_
     /// If `FREE_QUERY_END_GAPS` is true, then gaps after the end of the query are free.
     /// Note that this has a limitation: the min block size must be greater than the length of the query.
     ///
+    /// If `HEURISTIC_BACK_END_GAPS` is true, both trailing gaps are free and the endpoint is
+    /// selected from terminal-boundary cells visited by the normal adaptive global traversal.
+    /// Unlike `FREE_QUERY_END_GAPS`, this mode does not calculate a complete terminal boundary,
+    /// so it may miss the exact best endpoint.
+    ///
     /// Since larger scores are better, gap and mismatches penalties must be negative.
     ///
     /// The minimum and maximum sizes of the block must be powers of 2 that are greater than the
@@ -860,6 +1073,8 @@ impl<const TRACE: bool, const X_DROP: bool, const LOCAL_START: bool, const FREE_
         assert!(!LOCAL_START || !FREE_QUERY_START_GAPS, "Cannot set both LOCAL_START and FREE_QUERY_START_GAPS!");
         assert!(!X_DROP || !FREE_QUERY_END_GAPS, "Cannot set both X_DROP and FREE_QUERY_END_GAPS!");
         assert!(!FREE_QUERY_END_GAPS || min_size > query.len(), "Min block size must be larger than the query length for FREE_QUERY_END_GAPS!");
+        assert!(!HEURISTIC_BACK_END_GAPS || (!X_DROP && !LOCAL_START && !FREE_QUERY_START_GAPS && !FREE_QUERY_END_GAPS),
+            "HEURISTIC_BACK_END_GAPS requires a penalized global start and cannot be combined with X-drop or other free-gap modes!");
 
         unsafe { self.allocated.clear(query.len(), reference.len(), max_size, TRACE); }
 
@@ -922,6 +1137,9 @@ impl<const TRACE: bool, const X_DROP: bool, const LOCAL_START: bool, const FREE_
     /// If `FREE_QUERY_END_GAPS` is true, then gaps after the end of the query are free.
     /// Note that this has a limitation: the min block size must be greater than the length of the query.
     ///
+    /// If `HEURISTIC_BACK_END_GAPS` is true, both trailing gaps are free and the endpoint is
+    /// selected from terminal-boundary cells visited by the normal adaptive global traversal.
+    ///
     /// Since larger scores are better, gap and mismatches penalties must be negative.
     ///
     /// The minimum and maximum sizes of the block must be powers of 2 that are greater than the
@@ -952,6 +1170,8 @@ impl<const TRACE: bool, const X_DROP: bool, const LOCAL_START: bool, const FREE_
         assert!(!LOCAL_START || !FREE_QUERY_START_GAPS, "Cannot set both LOCAL_START and FREE_QUERY_START_GAPS!");
         assert!(!X_DROP || !FREE_QUERY_END_GAPS, "Cannot set both X_DROP and FREE_QUERY_END_GAPS!");
         assert!(!FREE_QUERY_END_GAPS || min_size > query.len(), "Min block size must be larger than the query length for FREE_QUERY_END_GAPS!");
+        assert!(!HEURISTIC_BACK_END_GAPS || (!X_DROP && !LOCAL_START && !FREE_QUERY_START_GAPS && !FREE_QUERY_END_GAPS),
+            "HEURISTIC_BACK_END_GAPS requires a penalized global start and cannot be combined with X-drop or other free-gap modes!");
 
         unsafe { self.allocated.clear(query.len(), profile.len(), max_size, TRACE); }
 
@@ -991,8 +1211,28 @@ impl<const TRACE: bool, const X_DROP: bool, const LOCAL_START: bool, const FREE_
         None
     }
 
-    align_core_gen!(align_core, Matrix, State, Self::place_block, Self::place_block);
-    align_core_gen!(align_profile_core, Profile, StateProfile, Self::place_block_profile_right, Self::place_block_profile_down);
+    align_core_gen!(
+        align_core,
+        Matrix,
+        State,
+        Self::place_block::<false, M>,
+        Self::place_block::<false, M>,
+        Self::place_block_heuristic_normal::<M>,
+        Self::place_block_heuristic_normal::<M>,
+        Self::place_block_boundary::<M>,
+        Self::place_block_boundary::<M>
+    );
+    align_core_gen!(
+        align_profile_core,
+        Profile,
+        StateProfile,
+        Self::place_block_profile_right,
+        Self::place_block_profile_down,
+        Self::place_block_profile_right_heuristic_normal,
+        Self::place_block_profile_down_heuristic_normal,
+        Self::place_block_profile_right_boundary,
+        Self::place_block_profile_down_boundary
+    );
 
     #[cfg_attr(feature = "simd_sse2", target_feature(enable = "sse2"))]
     #[cfg_attr(feature = "simd_avx2", target_feature(enable = "avx2"))]
@@ -1029,6 +1269,46 @@ impl<const TRACE: bool, const X_DROP: bool, const LOCAL_START: bool, const FREE_
     #[inline]
     unsafe fn suffix_max(buf: *const i16, buf_len: usize) -> i16 {
         simd_suffix_hmax_i16!(simd_load(buf.add(buf_len - L) as _), SHRINK_SUFFIX_LEN)
+    }
+
+    /// Reduces one SIMD vector on the last reference column. Full vectors use
+    /// SIMD horizontal max/argmax; only the single tail vector, if partially
+    /// outside the DP matrix, falls back to a bounded scalar lane scan.
+    #[cfg_attr(feature = "simd_sse2", target_feature(enable = "sse2"))]
+    #[cfg_attr(feature = "simd_avx2", target_feature(enable = "avx2"))]
+    #[cfg_attr(feature = "simd_wasm", target_feature(enable = "simd128"))]
+    #[cfg_attr(feature = "simd_neon", target_feature(enable = "neon"))]
+    #[allow(non_snake_case)]
+    #[inline]
+    unsafe fn consider_last_column_vector(candidate: &mut BoundaryCandidate,
+                                          D11: Simd,
+                                          kernel_i: usize,
+                                          kernel_j: usize,
+                                          query_len: usize,
+                                          right: bool) {
+        if kernel_i > query_len {
+            return;
+        }
+
+        let valid_lanes = cmp::min(L, query_len - kernel_i + 1);
+        if valid_lanes == L {
+            let max = simd_hmax_i16(D11);
+            let lane = simd_hargmax_i16(D11, max);
+            candidate.consider(max, kernel_i + lane, kernel_j, right);
+        } else {
+            // Values in padding lanes are not part of the DP matrix and must
+            // not participate in the reduction.
+            let mut lane = 0;
+            while lane < valid_lanes {
+                candidate.consider(
+                    simd_slow_extract_i16(D11, lane),
+                    kernel_i + lane,
+                    kernel_j,
+                    right,
+                );
+                lane += 1;
+            }
+        }
     }
 
     #[cfg_attr(feature = "simd_sse2", target_feature(enable = "sse2"))]
@@ -1080,7 +1360,8 @@ impl<const TRACE: bool, const X_DROP: bool, const LOCAL_START: bool, const FREE_
     #[cfg_attr(feature = "simd_wasm", target_feature(enable = "simd128"))]
     #[cfg_attr(feature = "simd_neon", target_feature(enable = "neon"))]
     #[allow(non_snake_case)]
-    unsafe fn place_block<M: Matrix>(state: &State<M>,
+    #[inline]
+    unsafe fn place_block<const TRACK_BOUNDARY: bool, M: Matrix>(state: &State<M>,
                                      query: &PaddedBytes,
                                      reference: &PaddedBytes,
                                      trace: &mut Trace,
@@ -1094,16 +1375,17 @@ impl<const TRACE: bool, const X_DROP: bool, const LOCAL_START: bool, const FREE_
                                      R_row: *mut i16,
                                      mut D_corner: Simd,
                                      relative_zero: i16,
-                                     right: bool) -> (Simd, Simd, Simd) {
+                                     right: bool) -> (Simd, Simd, Simd, BoundaryCandidate) {
         let gap_open = simd_set1_i16(state.gaps.open as i16);
         let gap_extend = simd_set1_i16(state.gaps.extend as i16);
         let (gap_extend_all, prefix_scan_consts) = get_prefix_scan_consts(gap_extend);
         let mut D_max = simd_set1_i16(MIN);
         let mut D_argmax_i = simd_set1_i16(0);
         let mut D_argmax_j = simd_set1_i16(0);
+        let mut boundary_candidate = BoundaryCandidate::none();
 
         if width == 0 || height == 0 {
-            return (D_max, D_argmax_i, D_argmax_j);
+            return (D_max, D_argmax_i, D_argmax_j, boundary_candidate);
         }
 
         // hottest loop in the whole program
@@ -1200,6 +1482,31 @@ impl<const TRACE: bool, const X_DROP: bool, const LOCAL_START: bool, const FREE_
                     D_argmax_j = simd_blend_i8(D_argmax_j, simd_set1_i16(j as i16), mask);
                 }
 
+                if TRACK_BOUNDARY {
+                    let kernel_j = start_j + j;
+                    let is_last_col = kernel_j == reference.len();
+                    let kernel_i = start_i + i;
+                    if is_last_col {
+                        Self::consider_last_column_vector(
+                            &mut boundary_candidate,
+                            D11,
+                            kernel_i,
+                            kernel_j,
+                            query.len(),
+                            right,
+                        );
+                    } else if kernel_i <= query.len() && query.len() < kernel_i + L {
+                        // The last row contributes exactly one lane per column.
+                        let lane = query.len() - kernel_i;
+                        boundary_candidate.consider(
+                            simd_slow_extract_i16(D11, lane),
+                            query.len(),
+                            kernel_j,
+                            right,
+                        );
+                    }
+                }
+
                 simd_store(D_col.add(i) as _, D11);
                 simd_store(C_col.add(i) as _, C11);
                 i += L;
@@ -1224,11 +1531,100 @@ impl<const TRACE: bool, const X_DROP: bool, const LOCAL_START: bool, const FREE_
             }
         }
 
-        (D_max, D_argmax_i, D_argmax_j)
+        (D_max, D_argmax_i, D_argmax_j, boundary_candidate)
     }
 
-    place_block_profile_gen!(place_block_profile_right, query, &PaddedBytes, reference, &P, query, reference, true);
-    place_block_profile_gen!(place_block_profile_down, reference, &P, query, &PaddedBytes, query, reference, false);
+    /// Normal BACK kernel kept separate from `align_core`. Non-BACK modes still
+    /// use the inline specialization above, while BACK avoids expanding both
+    /// the normal and boundary variants into its orchestration loop.
+    #[cfg_attr(feature = "simd_sse2", target_feature(enable = "sse2"))]
+    #[cfg_attr(feature = "simd_avx2", target_feature(enable = "avx2"))]
+    #[cfg_attr(feature = "simd_wasm", target_feature(enable = "simd128"))]
+    #[cfg_attr(feature = "simd_neon", target_feature(enable = "neon"))]
+    #[allow(non_snake_case)]
+    #[inline(never)]
+    unsafe fn place_block_heuristic_normal<M: Matrix>(state: &State<M>,
+                                                      query: &PaddedBytes,
+                                                      reference: &PaddedBytes,
+                                                      trace: &mut Trace,
+                                                      start_i: usize,
+                                                      start_j: usize,
+                                                      width: usize,
+                                                      height: usize,
+                                                      D_col: *mut i16,
+                                                      C_col: *mut i16,
+                                                      D_row: *mut i16,
+                                                      R_row: *mut i16,
+                                                      D_corner: Simd,
+                                                      relative_zero: i16,
+                                                      right: bool) -> (Simd, Simd, Simd, BoundaryCandidate) {
+        Self::place_block::<false, M>(
+            state,
+            query,
+            reference,
+            trace,
+            start_i,
+            start_j,
+            width,
+            height,
+            D_col,
+            C_col,
+            D_row,
+            R_row,
+            D_corner,
+            relative_zero,
+            right,
+        )
+    }
+
+    /// Boundary-aware kernel kept out of `align_core` so its larger reduction
+    /// path cannot evict the normal compute loop from the instruction cache.
+    #[cfg_attr(feature = "simd_sse2", target_feature(enable = "sse2"))]
+    #[cfg_attr(feature = "simd_avx2", target_feature(enable = "avx2"))]
+    #[cfg_attr(feature = "simd_wasm", target_feature(enable = "simd128"))]
+    #[cfg_attr(feature = "simd_neon", target_feature(enable = "neon"))]
+    #[allow(non_snake_case)]
+    #[inline(never)]
+    unsafe fn place_block_boundary<M: Matrix>(state: &State<M>,
+                                              query: &PaddedBytes,
+                                              reference: &PaddedBytes,
+                                              trace: &mut Trace,
+                                              start_i: usize,
+                                              start_j: usize,
+                                              width: usize,
+                                              height: usize,
+                                              D_col: *mut i16,
+                                              C_col: *mut i16,
+                                              D_row: *mut i16,
+                                              R_row: *mut i16,
+                                              D_corner: Simd,
+                                              relative_zero: i16,
+                                              right: bool) -> (Simd, Simd, Simd, BoundaryCandidate) {
+        Self::place_block::<true, M>(
+            state,
+            query,
+            reference,
+            trace,
+            start_i,
+            start_j,
+            width,
+            height,
+            D_col,
+            C_col,
+            D_row,
+            R_row,
+            D_corner,
+            relative_zero,
+            right,
+        )
+    }
+
+    place_block_profile_gen!(place_block_profile_right, query, &PaddedBytes, reference, &P, query, reference, true, false, inline);
+    place_block_profile_gen!(place_block_profile_down, reference, &P, query, &PaddedBytes, query, reference, false, false, inline);
+    place_block_profile_gen!(place_block_profile_right_heuristic_normal, query, &PaddedBytes, reference, &P, query, reference, true, false, inline(never));
+    place_block_profile_gen!(place_block_profile_down_heuristic_normal, reference, &P, query, &PaddedBytes, query, reference, false, false, inline(never));
+    place_block_profile_gen!(place_block_profile_right_boundary, query, &PaddedBytes, reference, &P, query, reference, true, true, inline(never));
+    place_block_profile_gen!(place_block_profile_down_boundary, reference, &P, query, &PaddedBytes, query, reference, false, true, inline(never));
 
     /// Get the resulting score and ending location of the alignment.
     #[inline]
@@ -2227,5 +2623,37 @@ mod tests {
         assert_eq!(res, AlignResult { score: 4, query_idx: 6, reference_idx: 6 });
         q_end.trace().cigar_eq(&q, &r, res.query_idx, res.reference_idx, &mut cigar);
         assert_eq!(cigar.to_string(), "3=1X2=");
+    }
+
+    #[test]
+    fn test_heuristic_back_end_gaps() {
+        let gaps = Gaps { open: -2, extend: -1 };
+        let matrix = NucMatrix::new_simple(1, -1);
+        let mut cigar = Cigar::new(100, 100);
+        let mut back = Block::<true, false, false, false, false, true>::new(100, 100, 32);
+
+        // The query reaches its terminal row first; the reference suffix is free.
+        let q = PaddedBytes::from_bytes::<NucMatrix>(b"AAAAAA", 32);
+        let r = PaddedBytes::from_bytes::<NucMatrix>(b"AAAAAACCCCCCCCCC", 32);
+        back.align(&q, &r, &matrix, gaps, 32..=32, 0);
+        let res = back.res();
+        assert_eq!(res, AlignResult { score: 6, query_idx: 6, reference_idx: 6 });
+        back.trace().cigar_eq(&q, &r, res.query_idx, res.reference_idx, &mut cigar);
+        assert_eq!(cigar.to_string(), "6=");
+
+        // The reference reaches its terminal column first; the query suffix is free.
+        let q = PaddedBytes::from_bytes::<NucMatrix>(b"AAAAAACCCCCCCCCC", 32);
+        let r = PaddedBytes::from_bytes::<NucMatrix>(b"AAAAAA", 32);
+        back.align(&q, &r, &matrix, gaps, 32..=32, 0);
+        let res = back.res();
+        assert_eq!(res, AlignResult { score: 6, query_idx: 6, reference_idx: 6 });
+        back.trace().cigar_eq(&q, &r, res.query_idx, res.reference_idx, &mut cigar);
+        assert_eq!(cigar.to_string(), "6=");
+
+        // With no free suffix, the terminal corner remains the best endpoint.
+        let q = PaddedBytes::from_bytes::<NucMatrix>(b"AAAAAA", 32);
+        let r = PaddedBytes::from_bytes::<NucMatrix>(b"AAAAAA", 32);
+        back.align(&q, &r, &matrix, gaps, 32..=32, 0);
+        assert_eq!(back.res(), AlignResult { score: 6, query_idx: 6, reference_idx: 6 });
     }
 }

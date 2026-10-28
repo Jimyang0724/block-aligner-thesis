@@ -58,11 +58,15 @@ typedef uint8_t Operation;
 
 /**
  * Amino acid scoring matrix.
+ *
+ * Supports characters `A` to `Z`. Lowercase characters are uppercased.
  */
 typedef struct AAMatrix AAMatrix;
 
 /**
  * Amino acid position specific scoring matrix.
+ *
+ * Supports characters `A` to `Z`. Lowercase characters are uppercased.
  */
 typedef struct AAProfile AAProfile;
 
@@ -73,8 +77,16 @@ typedef struct Cigar Cigar;
 
 /**
  * Nucleotide scoring matrix.
+ *
+ * Supports characters `A`, `C`, `G`, `N`, and `T`. Lowercase characters are uppercased.
+ *
+ * If a larger alphabet is needed (for example, with IUPAC characters), use `AAMatrix` instead.
  */
 typedef struct NucMatrix NucMatrix;
+
+/** Create/free the built-in simple nucleotide scoring matrix. */
+struct NucMatrix *block_new_simple_nucmatrix(int8_t match_score, int8_t mismatch_score);
+void block_free_nucmatrix(struct NucMatrix *matrix);
 
 /**
  * A padded string that helps avoid out of bounds access when using SIMD.
@@ -137,6 +149,9 @@ typedef struct ByteMatrix {
 extern "C" {
 #endif // __cplusplus
 
+/**
+ * Match = 1, mismatch = -1.
+ */
 extern const struct NucMatrix NW1;
 
 extern const struct AAMatrix BLOSUM45;
@@ -159,6 +174,9 @@ extern const struct AAMatrix PAM200;
 
 extern const struct AAMatrix PAM250;
 
+/**
+ * Match = 1, mismatch = -1.
+ */
 extern const struct ByteMatrix BYTES1;
 
 /**
@@ -346,6 +364,14 @@ void block_set_bytes_rev_padded_aa(struct PaddedBytes *padded,
  * Frees a padded amino acid string.
  */
 void block_free_padded_aa(struct PaddedBytes *padded);
+
+/** Create, populate, and free a padded nucleotide sequence. */
+struct PaddedBytes *block_new_padded_nuc(uintptr_t len, uintptr_t max_size);
+void block_set_bytes_padded_nuc(struct PaddedBytes *padded,
+                                const uint8_t *s,
+                                uintptr_t len,
+                                uintptr_t max_size);
+void block_free_padded_nuc(struct PaddedBytes *padded);
 
 /**
  *Create a new block aligner instance for global alignment of amino acid strings (no traceback).
@@ -561,8 +587,109 @@ void block_cigar_eq_aa_trace_xdrop(BlockHandle b,
  */
 void block_free_aa_trace_xdrop(BlockHandle b);
 
-#ifdef __cplusplus
-} // extern "C"
-#endif // __cplusplus
+/**
+ *Create a new heuristic BACK aligner for amino acid strings, with traceback.
+ */
+BlockHandle block_new_aa_trace_back_heuristic(uintptr_t query_len,
+                                              uintptr_t reference_len,
+                                              uintptr_t max_size);
 
-#endif /* block_aligner_h */
+/**
+ *Align two amino acid strings with penalized starts and heuristic free trailing gaps on both sequences.
+ */
+void block_align_aa_trace_back_heuristic(BlockHandle b,
+                                         const struct PaddedBytes *q,
+                                         const struct PaddedBytes *r,
+                                         const struct AAMatrix *m,
+                                         struct Gaps g,
+                                         struct SizeRange s,
+                                         int32_t x);
+
+/**
+ *Align an amino acid sequence to a profile with heuristic free trailing gaps, with traceback.
+ */
+void block_align_profile_aa_trace_back_heuristic(BlockHandle b,
+                                                 const struct PaddedBytes *q,
+                                                 const struct AAProfile *r,
+                                                 struct SizeRange s,
+                                                 int32_t x);
+
+/**
+ *Retrieves the result of heuristic BACK alignment with traceback.
+ */
+struct AlignResult block_res_aa_trace_back_heuristic(BlockHandle b);
+
+/**
+ *Retrieves the prefix CIGAR ending at the heuristic BACK endpoint.
+ */
+void block_cigar_aa_trace_back_heuristic(BlockHandle b,
+                                         uintptr_t query_idx,
+                                         uintptr_t reference_idx,
+                                         struct Cigar *cigar);
+
+/**
+ *Retrieves the prefix =/X CIGAR ending at the heuristic BACK endpoint.
+ */
+void block_cigar_eq_aa_trace_back_heuristic(BlockHandle b,
+                                            const struct PaddedBytes *q,
+                                            const struct PaddedBytes *r,
+                                            uintptr_t query_idx,
+                                            uintptr_t reference_idx,
+                                            struct Cigar *cigar);
+
+/**
+ *Frees a heuristic BACK aligner with traceback.
+ */
+void block_free_aa_trace_back_heuristic(BlockHandle b);
+
+/* Nucleotide traceback APIs used by the BlowTorch wrapper. */
+BlockHandle block_new_nuc_trace(uintptr_t query_len, uintptr_t reference_len, uintptr_t max_size);
+void block_align_nuc_trace(BlockHandle b,
+                           const struct PaddedBytes *q,
+                           const struct PaddedBytes *r,
+                           const struct NucMatrix *m,
+                           struct Gaps g,
+                           struct SizeRange s,
+                           int32_t x);
+struct AlignResult block_res_nuc_trace(BlockHandle b);
+void block_cigar_nuc_trace(BlockHandle b,
+                           uintptr_t query_idx,
+                           uintptr_t reference_idx,
+                           struct Cigar *cigar);
+void block_free_nuc_trace(BlockHandle b);
+
+BlockHandle block_new_nuc_trace_xdrop(uintptr_t query_len, uintptr_t reference_len, uintptr_t max_size);
+void block_align_nuc_trace_xdrop(BlockHandle b,
+                                 const struct PaddedBytes *q,
+                                 const struct PaddedBytes *r,
+                                 const struct NucMatrix *m,
+                                 struct Gaps g,
+                                 struct SizeRange s,
+                                 int32_t x);
+struct AlignResult block_res_nuc_trace_xdrop(BlockHandle b);
+void block_cigar_nuc_trace_xdrop(BlockHandle b,
+                                 uintptr_t query_idx,
+                                 uintptr_t reference_idx,
+                                 struct Cigar *cigar);
+void block_free_nuc_trace_xdrop(BlockHandle b);
+
+BlockHandle block_new_nuc_trace_back_heuristic(uintptr_t query_len, uintptr_t reference_len, uintptr_t max_size);
+void block_align_nuc_trace_back_heuristic(BlockHandle b,
+                                          const struct PaddedBytes *q,
+                                          const struct PaddedBytes *r,
+                                          const struct NucMatrix *m,
+                                          struct Gaps g,
+                                          struct SizeRange s,
+                                          int32_t x);
+struct AlignResult block_res_nuc_trace_back_heuristic(BlockHandle b);
+void block_cigar_nuc_trace_back_heuristic(BlockHandle b,
+                                          uintptr_t query_idx,
+                                          uintptr_t reference_idx,
+                                          struct Cigar *cigar);
+void block_free_nuc_trace_back_heuristic(BlockHandle b);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif  // __cplusplus
+
+#endif  /* block_aligner_h */

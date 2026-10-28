@@ -2,13 +2,24 @@
 //!
 //! Generics are monomorphised manually.
 //!
-//! Nucleotide and arbitrary byte alignment do not have bindings yet.
+//! Nucleotide and arbitrary byte alignment bindings are exposed below.
 
 use std::ffi::c_void;
 
 use crate::scan_block::*;
 use crate::scores::*;
 use crate::cigar::*;
+
+// Nucleotide matrix and padded sequence bindings.
+#[no_mangle]
+pub unsafe extern fn block_new_simple_nucmatrix(match_score: i8, mismatch_score: i8) -> *mut NucMatrix {
+    Box::into_raw(Box::new(NucMatrix::new_simple(match_score, mismatch_score)))
+}
+
+#[no_mangle]
+pub unsafe extern fn block_free_nucmatrix(matrix: *mut NucMatrix) {
+    drop(Box::from_raw(matrix));
+}
 
 // avoid generics by using void pointer and monomorphism
 /// A handle for a block in block aligner.
@@ -256,6 +267,25 @@ pub unsafe extern fn block_free_padded_aa(padded: *mut PaddedBytes) {
     drop(Box::from_raw(padded));
 }
 
+/// Create an empty padded nucleotide sequence.
+#[no_mangle]
+pub unsafe extern fn block_new_padded_nuc(len: usize, max_size: usize) -> *mut PaddedBytes {
+    Box::into_raw(Box::new(PaddedBytes::new::<NucMatrix>(len, max_size)))
+}
+
+/// Set the bytes of a padded nucleotide sequence.
+#[no_mangle]
+pub unsafe extern fn block_set_bytes_padded_nuc(padded: *mut PaddedBytes, s: *const u8, len: usize, max_size: usize) {
+    let bytes = std::slice::from_raw_parts(s, len);
+    (&mut *padded).set_bytes::<NucMatrix>(bytes, max_size);
+}
+
+/// Free a padded nucleotide sequence.
+#[no_mangle]
+pub unsafe extern fn block_free_padded_nuc(padded: *mut PaddedBytes) {
+    drop(Box::from_raw(padded));
+}
+
 
 // Block
 
@@ -267,13 +297,13 @@ macro_rules! gen_functions {
      $trace_name:ident, $trace_doc:expr,
      $trace_eq_name:ident, $trace_eq_doc:expr,
      $free_name:ident, $free_doc:expr,
-     $matrix:ty, $profile:ty, $trace:literal, $x_drop:literal) => {
+     $matrix:ty, $profile:ty, $trace:literal, $x_drop:literal, $heuristic_back:literal) => {
         #[doc = $new_doc]
         #[no_mangle]
         pub unsafe extern fn $new_name(query_len: usize,
                                        reference_len: usize,
                                        max_size: usize) -> BlockHandle {
-            let aligner = Box::new(Block::<$trace, $x_drop>::new(query_len, reference_len, max_size));
+            let aligner = Box::new(Block::<$trace, $x_drop, false, false, false, $heuristic_back>::new(query_len, reference_len, max_size));
             Box::into_raw(aligner) as BlockHandle
         }
 
@@ -286,7 +316,7 @@ macro_rules! gen_functions {
                                          g: Gaps,
                                          s: SizeRange,
                                          x: i32) {
-            let aligner = &mut *(b as *mut Block<$trace, $x_drop>);
+            let aligner = &mut *(b as *mut Block<$trace, $x_drop, false, false, false, $heuristic_back>);
             aligner.align(&*q, &*r, &*m, g, s.min..=s.max, x);
         }
 
@@ -297,35 +327,35 @@ macro_rules! gen_functions {
                                                  r: *const $profile,
                                                  s: SizeRange,
                                                  x: i32) {
-            let aligner = &mut *(b as *mut Block<$trace, $x_drop>);
+            let aligner = &mut *(b as *mut Block<$trace, $x_drop, false, false, false, $heuristic_back>);
             aligner.align_profile(&*q, &*r, s.min..=s.max, x);
         }
 
         #[doc = $res_doc]
         #[no_mangle]
         pub unsafe extern fn $res_name(b: BlockHandle) -> AlignResult {
-            let aligner = &*(b as *const Block<$trace, $x_drop>);
+            let aligner = &*(b as *const Block<$trace, $x_drop, false, false, false, $heuristic_back>);
             aligner.res()
         }
 
         #[doc = $trace_doc]
         #[no_mangle]
         pub unsafe extern fn $trace_name(b: BlockHandle, query_idx: usize, reference_idx: usize, cigar: *mut Cigar) {
-            let aligner = &*(b as *const Block<$trace, $x_drop>);
+            let aligner = &*(b as *const Block<$trace, $x_drop, false, false, false, $heuristic_back>);
             aligner.trace().cigar(query_idx, reference_idx, &mut *cigar);
         }
 
         #[doc = $trace_eq_doc]
         #[no_mangle]
         pub unsafe extern fn $trace_eq_name(b: BlockHandle, q: *const PaddedBytes, r: *const PaddedBytes, query_idx: usize, reference_idx: usize, cigar: *mut Cigar) {
-            let aligner = &*(b as *const Block<$trace, $x_drop>);
+            let aligner = &*(b as *const Block<$trace, $x_drop, false, false, false, $heuristic_back>);
             aligner.trace().cigar_eq(&*q, &*r, query_idx, reference_idx, &mut *cigar);
         }
 
         #[doc = $free_doc]
         #[no_mangle]
         pub unsafe extern fn $free_name(b: BlockHandle) {
-            drop(Box::from_raw(b as *mut Block<$trace, $x_drop>));
+            drop(Box::from_raw(b as *mut Block<$trace, $x_drop, false, false, false, $heuristic_back>));
         }
     };
 }
@@ -345,7 +375,7 @@ gen_functions!(
     "Don't use.",
     block_free_aa,
     "Frees the block used for global alignment of two amino acid strings (no traceback).",
-    AAMatrix, AAProfile, false, false
+    AAMatrix, AAProfile, false, false, false
 );
 
 gen_functions!(
@@ -363,7 +393,7 @@ gen_functions!(
     "Don't use.",
     block_free_aa_xdrop,
     "Frees the block used for X-drop alignment of two amino acid strings (no traceback).",
-    AAMatrix, AAProfile, false, true
+    AAMatrix, AAProfile, false, true, false
 );
 
 gen_functions!(
@@ -381,7 +411,7 @@ gen_functions!(
     "Retrieves the resulting CIGAR string from global alignment of two amino acid strings, with traceback containing =/X.",
     block_free_aa_trace,
     "Frees the block used for global alignment of two amino acid strings, with traceback.",
-    AAMatrix, AAProfile, true, false
+    AAMatrix, AAProfile, true, false, false
 );
 
 gen_functions!(
@@ -399,5 +429,77 @@ gen_functions!(
     "Retrieves the resulting CIGAR string from X-drop alignment of two amino acid strings, with traceback containing =/X.",
     block_free_aa_trace_xdrop,
     "Frees the block used for X-drop alignment of two amino acid strings, with traceback.",
-    AAMatrix, AAProfile, true, true
+    AAMatrix, AAProfile, true, true, false
+);
+
+gen_functions!(
+    block_new_aa_trace_back_heuristic,
+    "Create a new heuristic BACK aligner for amino acid strings, with traceback.",
+    block_align_aa_trace_back_heuristic,
+    "Align two amino acid strings with penalized starts and heuristic free trailing gaps on both sequences.",
+    block_align_profile_aa_trace_back_heuristic,
+    "Align an amino acid sequence to a profile with heuristic free trailing gaps, with traceback.",
+    block_res_aa_trace_back_heuristic,
+    "Retrieves the result of heuristic BACK alignment with traceback.",
+    block_cigar_aa_trace_back_heuristic,
+    "Retrieves the prefix CIGAR ending at the heuristic BACK endpoint.",
+    block_cigar_eq_aa_trace_back_heuristic,
+    "Retrieves the prefix =/X CIGAR ending at the heuristic BACK endpoint.",
+    block_free_aa_trace_back_heuristic,
+    "Frees a heuristic BACK aligner with traceback.",
+    AAMatrix, AAProfile, true, false, true
+);
+
+gen_functions!(
+    block_new_nuc_trace,
+    "Create a nucleotide global aligner with traceback.",
+    block_align_nuc_trace,
+    "Globally align nucleotide sequences with traceback.",
+    _block_align_profile_nuc_trace,
+    "Unused nucleotide profile alignment entry point.",
+    block_res_nuc_trace,
+    "Get the result of nucleotide global alignment.",
+    block_cigar_nuc_trace,
+    "Get the CIGAR for nucleotide global alignment.",
+    _block_cigar_eq_nuc_trace,
+    "Unused nucleotide =/X CIGAR entry point.",
+    block_free_nuc_trace,
+    "Free a nucleotide global aligner.",
+    NucMatrix, AAProfile, true, false, false
+);
+
+gen_functions!(
+    block_new_nuc_trace_xdrop,
+    "Create a nucleotide X-drop aligner with traceback.",
+    block_align_nuc_trace_xdrop,
+    "Align nucleotide sequences using X-drop with traceback.",
+    _block_align_profile_nuc_trace_xdrop,
+    "Unused nucleotide profile X-drop entry point.",
+    block_res_nuc_trace_xdrop,
+    "Get the result of nucleotide X-drop alignment.",
+    block_cigar_nuc_trace_xdrop,
+    "Get the CIGAR for nucleotide X-drop alignment.",
+    _block_cigar_eq_nuc_trace_xdrop,
+    "Unused nucleotide =/X X-drop CIGAR entry point.",
+    block_free_nuc_trace_xdrop,
+    "Free a nucleotide X-drop aligner.",
+    NucMatrix, AAProfile, true, true, false
+);
+
+gen_functions!(
+    block_new_nuc_trace_back_heuristic,
+    "Create a heuristic nucleotide BACK aligner with traceback.",
+    block_align_nuc_trace_back_heuristic,
+    "Align nucleotides with penalized starts and heuristic free trailing gaps.",
+    _block_align_profile_nuc_trace_back_heuristic,
+    "Unused nucleotide profile BACK entry point.",
+    block_res_nuc_trace_back_heuristic,
+    "Get the result of heuristic nucleotide BACK alignment.",
+    block_cigar_nuc_trace_back_heuristic,
+    "Get the CIGAR for heuristic nucleotide BACK alignment.",
+    _block_cigar_eq_nuc_trace_back_heuristic,
+    "Unused nucleotide =/X BACK CIGAR entry point.",
+    block_free_nuc_trace_back_heuristic,
+    "Free a heuristic nucleotide BACK aligner.",
+    NucMatrix, AAProfile, true, false, true
 );
