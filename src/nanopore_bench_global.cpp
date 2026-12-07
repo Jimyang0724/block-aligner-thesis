@@ -79,7 +79,7 @@ Options parse_options(int argc, char **argv) {
                    "[--aligners block,ksw2,ksw2_exact,wfa,striped] "
                    "[--scoring blowtorch|paper] [--max-pairs N] [--repeat N]\n"
                    "Additional aligners: ksw2_band_1,ksw2_band_10,"
-                   "ksw2_exact_band_1,ksw2_exact_band_10.\n"
+                   "ksw2_exact_band_1,ksw2_exact_band_10,wfa_adaptive (run-time WF-adaptive WFA).\n"
                    "The _xdrop binary accepts only --aligners wfa_xdrop.\n"
                    "Input: alternating reference and query DNA lines; output: CSV on stdout.\n";
       std::exit(0);
@@ -226,6 +226,11 @@ Result run_one(const std::string &name, const std::vector<Pair> &pairs, bool pap
   }
   if (name == "wfa" || name == "wfa_xdrop") {
     biovoltron::GlobalAlignmentWFA<1,1,1,1> aligner(match, mismatch, gap_open, gap_extend);
+    return time_pairs(aligner, pairs);
+  }
+  if (name == "wfa_adaptive") {
+    // WF-adaptive WFA chosen at run time, as in the unified replay driver (--aligner wfa_adaptive).
+    biovoltron::GlobalAlignmentWFA<1,1,1,1> aligner(match, mismatch, gap_open, gap_extend, true);
     return time_pairs(aligner, pairs);
   }
   if (name == "striped") {
